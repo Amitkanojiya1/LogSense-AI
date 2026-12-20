@@ -3,6 +3,7 @@ pandas
 plotly
 python-dotenv
 google-genai
+requests
 sqlalchemy
 reportlab
 pytest

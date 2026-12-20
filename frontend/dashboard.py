@@ -16,6 +16,17 @@ from backend.error_detector import (
     analyze_errors,
     get_incident_summary,
 )
+from backend.jira_client import (
+    JiraClientError,
+    add_occurrence_comment,
+    build_issue_summary,
+    build_jira_labels,
+    build_plain_description,
+    create_jira_issue,
+    find_similar_issues,
+    get_jira_configuration_status,
+    map_severity_to_priority,
+)
 from backend.log_parser import (
     OUTPUT_COLUMNS,
     SUPPORTED_EXTENSIONS,
@@ -30,7 +41,14 @@ _SESSION_INCIDENTS_KEY = "grouped_incidents_df"
 _SESSION_DETECTED_KEY = "detected_errors_df"
 _SESSION_AI_RESULTS_KEY = "ai_incident_analyses"
 _SESSION_AI_ERRORS_KEY = "ai_incident_errors"
+_SESSION_JIRA_LINKS_KEY = "jira_linked_issues"
+_SESSION_JIRA_SEARCH_KEY = "jira_duplicate_searches"
+_SESSION_JIRA_ERRORS_KEY = "jira_action_errors"
+_SESSION_JIRA_COMMENTS_KEY = "jira_occurrence_comments"
 _SESSION_UPLOADER_VERSION_KEY = "log_uploader_version"
+
+_JIRA_ISSUE_TYPE_OPTIONS: tuple[str, ...] = ("Bug", "Task", "Incident", "Story")
+_JIRA_PRIORITY_OPTIONS: tuple[str, ...] = ("Highest", "High", "Medium", "Low", "Lowest")
 
 _CRITICAL_LEVELS: tuple[str, ...] = ("CRITICAL", "FATAL")
 
@@ -68,11 +86,20 @@ def _clear_ai_state() -> None:
     st.session_state.pop(_SESSION_AI_ERRORS_KEY, None)
 
 
+def _clear_jira_state() -> None:
+    """Clear cached Jira links, duplicate lookup results, and errors."""
+    st.session_state.pop(_SESSION_JIRA_LINKS_KEY, None)
+    st.session_state.pop(_SESSION_JIRA_SEARCH_KEY, None)
+    st.session_state.pop(_SESSION_JIRA_ERRORS_KEY, None)
+    st.session_state.pop(_SESSION_JIRA_COMMENTS_KEY, None)
+
+
 def _clear_analysis_state() -> None:
-    """Clear stored incident analysis and cached AI results from session state."""
+    """Clear stored incident analysis and cached AI/Jira results from session state."""
     st.session_state.pop(_SESSION_INCIDENTS_KEY, None)
     st.session_state.pop(_SESSION_DETECTED_KEY, None)
     _clear_ai_state()
+    _clear_jira_state()
 
 
 def _clear_all_log_state() -> None:
@@ -98,6 +125,347 @@ def _get_ai_errors_store() -> dict[str, dict]:
     if _SESSION_AI_ERRORS_KEY not in st.session_state:
         st.session_state[_SESSION_AI_ERRORS_KEY] = {}
     return st.session_state[_SESSION_AI_ERRORS_KEY]
+
+
+def _get_jira_links_store() -> dict[str, dict]:
+    """Return session dictionary mapping incident ID to linked/created Jira ticket metadata."""
+    if _SESSION_JIRA_LINKS_KEY not in st.session_state:
+        st.session_state[_SESSION_JIRA_LINKS_KEY] = {}
+    return st.session_state[_SESSION_JIRA_LINKS_KEY]
+
+
+def _get_jira_search_store() -> dict[str, dict]:
+    """Return session dictionary caching duplicate search results by incident ID."""
+    if _SESSION_JIRA_SEARCH_KEY not in st.session_state:
+        st.session_state[_SESSION_JIRA_SEARCH_KEY] = {}
+    return st.session_state[_SESSION_JIRA_SEARCH_KEY]
+
+
+def _get_jira_errors_store() -> dict[str, str]:
+    """Return session dictionary storing latest Jira error message by incident ID."""
+    if _SESSION_JIRA_ERRORS_KEY not in st.session_state:
+        st.session_state[_SESSION_JIRA_ERRORS_KEY] = {}
+    return st.session_state[_SESSION_JIRA_ERRORS_KEY]
+
+
+def _get_jira_comments_store() -> dict[str, str]:
+    """Return session dictionary tracking latest occurrence comment ID by incident ID."""
+    if _SESSION_JIRA_COMMENTS_KEY not in st.session_state:
+        st.session_state[_SESSION_JIRA_COMMENTS_KEY] = {}
+    return st.session_state[_SESSION_JIRA_COMMENTS_KEY]
+
+
+def _render_jira_create_form(
+    row: dict,
+    analysis: dict | None,
+    *,
+    jira_project_key: str,
+    default_issue_type: str,
+    key_suffix: str = "default",
+    relates_to_key: str | None = None,
+    force_create: bool = False,
+) -> None:
+    """Render an editable Jira ticket creation form with duplicate-safe submission."""
+    inc_id = str(row["incident_id"])
+    links_store = _get_jira_links_store()
+    errors_store = _get_jira_errors_store()
+
+    default_summary = build_issue_summary(row)
+    default_desc = build_plain_description(row, analysis)
+    default_priority = map_severity_to_priority(str(row.get("severity") or ""))
+    app_name = (
+        str(analysis.get("application_name")).strip()
+        if analysis and analysis.get("application_name")
+        else ""
+    )
+    if not app_name or app_name.lower() == "unknown":
+        app_name = infer_application_name(row)
+    labels_preview = build_jira_labels(row, application_name=app_name)
+
+    type_options = list(_JIRA_ISSUE_TYPE_OPTIONS)
+    if default_issue_type and default_issue_type not in type_options:
+        type_options.insert(0, default_issue_type)
+    type_index = type_options.index(default_issue_type) if default_issue_type in type_options else 0
+    prio_index = (
+        _JIRA_PRIORITY_OPTIONS.index(default_priority)
+        if default_priority in _JIRA_PRIORITY_OPTIONS
+        else 2
+    )
+
+    with st.form(key=f"jira_create_form_{inc_id}_{key_suffix}"):
+        f_col1, f_col2, f_col3 = st.columns([1.2, 1.2, 1.2])
+        with f_col1:
+            project_val = st.text_input(
+                "Project Key",
+                value=jira_project_key,
+                disabled=True,
+            )
+        with f_col2:
+            issue_type_val = st.selectbox(
+                "Issue Type",
+                options=type_options,
+                index=type_index,
+            )
+        with f_col3:
+            priority_val = st.selectbox(
+                "Priority",
+                options=list(_JIRA_PRIORITY_OPTIONS),
+                index=prio_index,
+            )
+
+        summary_val = st.text_input("Summary", value=default_summary, max_chars=240)
+        description_val = st.text_area(
+            "Description (sanitized)",
+            value=default_desc,
+            height=200,
+        )
+        st.caption(f"**Labels to attach:** `{', '.join(labels_preview)}`")
+        if relates_to_key:
+            st.caption(f"Will link as **Relates to** `{relates_to_key}` (regression tracking).")
+
+        submit_label = "Create Separate Jira Ticket" if force_create else "Create Jira Ticket"
+        submitted = st.form_submit_button(submit_label, type="primary")
+
+    if submitted:
+        with st.spinner("Creating Jira ticket (with duplicate re-check)..."):
+            try:
+                outcome = create_jira_issue(
+                    row,
+                    analysis,
+                    summary=summary_val,
+                    description_text=description_val,
+                    issue_type=issue_type_val,
+                    priority=priority_val,
+                    project_key=project_val,
+                    relates_to_key=relates_to_key,
+                    force_create=force_create,
+                )
+                links_store[inc_id] = {
+                    **outcome["issue"],
+                    "linked_via": "created" if outcome["created"] else "duplicate_guard",
+                }
+                errors_store.pop(inc_id, None)
+                if outcome.get("duplicate_found"):
+                    links_store[inc_id]["linked_via"] = "duplicate_guard"
+                st.rerun(scope="fragment")
+            except JiraClientError as exc:
+                errors_store[inc_id] = exc.message
+
+
+def _render_jira_ticket_section(row: dict, analysis: dict | None) -> None:
+    """Render duplicate-aware Jira ticket lookup, auto-linking, commenting, and creation UI."""
+    inc_id = str(row["incident_id"])
+    st.divider()
+    st.markdown("##### Jira Ticket Integration")
+
+    jira_status = get_jira_configuration_status()
+    if not jira_status.configured:
+        st.info(
+            f"{jira_status.reason} Set `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, "
+            "and `JIRA_PROJECT_KEY` in `.env` to enable Jira ticket creation and duplicate checks."
+        )
+        return
+
+    links_store = _get_jira_links_store()
+    search_store = _get_jira_search_store()
+    errors_store = _get_jira_errors_store()
+    comments_store = _get_jira_comments_store()
+
+    st.caption(
+        f"Connected project: `{jira_status.project_key}` (`{jira_status.base_url}`). "
+        "Checks for exact & similar open tickets before creating to prevent duplicates."
+    )
+
+    # Case 1: Already linked/created in this session.
+    if inc_id in links_store:
+        linked = links_store[inc_id]
+        issue_key = linked["key"]
+        issue_url = linked["url"]
+        via = linked.get("linked_via", "linked")
+        verb = "Created" if via == "created" else "Linked"
+
+        if via == "duplicate_guard":
+            st.warning(
+                f"**Duplicate prevented:** Another user already raised **`{issue_key}`** "
+                f"for this error — linked automatically: {linked.get('summary', '')} "
+                f"*({linked.get('status', 'Open')})*"
+            )
+        else:
+            st.success(
+                f"**{verb} Jira ticket:** `{issue_key}` — {linked.get('summary', '')} "
+                f"*({linked.get('status', 'Open')})*"
+            )
+        if inc_id in comments_store:
+            st.caption(f"Occurrence comment added to `{issue_key}` (ID: `{comments_store[inc_id]}`).")
+
+        act1, act2, act3 = st.columns([1.4, 1.8, 1.2])
+        with act1:
+            st.link_button(f"Open {issue_key} ↗", url=issue_url, use_container_width=True)
+        with act2:
+            if st.button(
+                f"Add Occurrence Comment",
+                key=f"jira_comment_{inc_id}_{issue_key}",
+                use_container_width=True,
+            ):
+                with st.spinner(f"Adding occurrence comment to {issue_key}..."):
+                    try:
+                        res = add_occurrence_comment(issue_key, row)
+                        comments_store[inc_id] = res.get("comment_id") or "posted"
+                        errors_store.pop(inc_id, None)
+                        st.rerun(scope="fragment")
+                    except JiraClientError as exc:
+                        errors_store[inc_id] = exc.message
+        with act3:
+            if st.button(
+                "Recheck Jira",
+                key=f"jira_recheck_{inc_id}",
+                use_container_width=True,
+            ):
+                links_store.pop(inc_id, None)
+                search_store.pop(inc_id, None)
+                errors_store.pop(inc_id, None)
+                comments_store.pop(inc_id, None)
+                with st.spinner("Rechecking Jira for duplicates..."):
+                    try:
+                        search_store[inc_id] = find_similar_issues(row)
+                        st.rerun(scope="fragment")
+                    except JiraClientError as exc:
+                        errors_store[inc_id] = exc.message
+
+        if inc_id in errors_store:
+            st.error(errors_store[inc_id])
+        return
+
+    # Action trigger: check Jira for duplicates before creating.
+    if inc_id not in search_store:
+        if st.button(
+            "Check & Raise Jira Ticket",
+            key=f"jira_check_btn_{inc_id}",
+            type="secondary",
+        ):
+            with st.spinner("Checking Jira for existing or similar tickets..."):
+                try:
+                    search_store[inc_id] = find_similar_issues(row)
+                    errors_store.pop(inc_id, None)
+                    st.rerun(scope="fragment")
+                except JiraClientError as exc:
+                    errors_store[inc_id] = exc.message
+
+        if inc_id in errors_store:
+            st.error(errors_store[inc_id])
+        return
+
+    matches = search_store[inc_id]
+    exact_open = matches.get("exact_open_match")
+    exact_closed = matches.get("exact_closed_matches") or []
+    similar_open = matches.get("similar_open_matches") or []
+
+    # Layer 1 hit: exact open duplicate found!
+    if exact_open is not None:
+        dup_key = exact_open["key"]
+        st.warning(
+            f"**Similar open Jira ticket already exists:** `{dup_key}` — "
+            f"{exact_open['summary']} *({exact_open['status']})*"
+        )
+        b1, b2, b3 = st.columns([1.6, 1.4, 1.6])
+        with b1:
+            if st.button(
+                f"Link {dup_key} to This Error",
+                key=f"jira_link_exact_{inc_id}_{dup_key}",
+                type="primary",
+                use_container_width=True,
+            ):
+                links_store[inc_id] = {**exact_open, "linked_via": "linked"}
+                errors_store.pop(inc_id, None)
+                st.rerun(scope="fragment")
+        with b2:
+            st.link_button(
+                f"Open {dup_key} ↗",
+                url=exact_open["url"],
+                use_container_width=True,
+            )
+        with b3:
+            if st.button(
+                "Comment & Link",
+                key=f"jira_comment_link_{inc_id}_{dup_key}",
+                use_container_width=True,
+            ):
+                with st.spinner(f"Posting occurrence update to {dup_key}..."):
+                    try:
+                        res = add_occurrence_comment(dup_key, row)
+                        links_store[inc_id] = {**exact_open, "linked_via": "linked"}
+                        comments_store[inc_id] = res.get("comment_id") or "posted"
+                        errors_store.pop(inc_id, None)
+                        st.rerun(scope="fragment")
+                    except JiraClientError as exc:
+                        errors_store[inc_id] = exc.message
+
+        with st.expander("Create a separate ticket anyway", expanded=False):
+            st.caption(
+                "Only use this if this error is genuinely distinct from the existing open ticket."
+            )
+            _render_jira_create_form(
+                row,
+                analysis,
+                jira_project_key=jira_status.project_key,
+                default_issue_type=jira_status.issue_type,
+                key_suffix="override",
+                force_create=True,
+            )
+
+        if inc_id in errors_store:
+            st.error(errors_store[inc_id])
+        return
+
+    # Layer 2 hits: possible similar open tickets (e.g. manually created tickets).
+    if similar_open:
+        st.info(
+            f"Found **{len(similar_open)}** possibly similar open ticket"
+            f"{'s' if len(similar_open) != 1 else ''} in `{jira_status.project_key}`. "
+            "Link an existing ticket to avoid duplicates, or create a new one below."
+        )
+        for cand in similar_open:
+            cand_key = cand["key"]
+            pct = int(round(float(cand.get("similarity") or 0.0) * 100))
+            sc1, sc2, sc3 = st.columns([3.0, 1.1, 1.3], vertical_alignment="center")
+            with sc1:
+                st.markdown(f"**`{cand_key}`** — {cand['summary']}")
+                st.caption(f"Status: {cand['status']} · Similarity: ~{pct}%")
+            with sc2:
+                st.link_button("View ↗", url=cand["url"], use_container_width=True)
+            with sc3:
+                if st.button(
+                    f"Link {cand_key}",
+                    key=f"jira_link_sim_{inc_id}_{cand_key}",
+                    use_container_width=True,
+                ):
+                    links_store[inc_id] = {**cand, "linked_via": "linked"}
+                    errors_store.pop(inc_id, None)
+                    st.rerun(scope="fragment")
+
+    relates_to_key: str | None = None
+    if exact_closed:
+        closed = exact_closed[0]
+        relates_to_key = closed["key"]
+        st.warning(
+            f"Previously resolved ticket matched this fingerprint: **`{relates_to_key}`** — "
+            f"{closed['summary']} *({closed['status']})*. Creating a new ticket will link it as **Relates to** `{relates_to_key}`."
+        )
+    elif not similar_open:
+        st.success(f"No duplicate Jira ticket found in `{jira_status.project_key}`.")
+
+    _render_jira_create_form(
+        row,
+        analysis,
+        jira_project_key=jira_status.project_key,
+        default_issue_type=jira_status.issue_type,
+        key_suffix="new",
+        relates_to_key=relates_to_key,
+        force_create=False,
+    )
+
+    if inc_id in errors_store:
+        st.error(errors_store[inc_id])
 
 
 def _run_ai_analysis_for_incidents(
@@ -304,15 +672,18 @@ def _render_ai_analysis_content(row: dict) -> None:
             err = errors_store[inc_id]
             st.error(f"Latest regeneration failed: {err.get('error', 'Unknown error.')}")
 
+        _render_jira_ticket_section(row, analysis)
         return
 
     if inc_id in errors_store:
         err = errors_store[inc_id]
         st.error(f"AI analysis unavailable: {err.get('error', 'Unknown error.')}")
         st.button("Retry AI Analysis", key=f"dialog_retry_ai_{inc_id}")
+        _render_jira_ticket_section(row, None)
         return
 
     st.info("No AI analysis available for this error group yet.")
+    _render_jira_ticket_section(row, None)
 
 
 @st.dialog("AI Log Analysis", width="large", on_dismiss="rerun")
@@ -452,6 +823,7 @@ def _render_ai_error_list_section(incidents_df: pd.DataFrame) -> None:
 
     results_store = _get_ai_results_store()
     errors_store = _get_ai_errors_store()
+    jira_links_store = _get_jira_links_store()
 
     h_sev, h_err, h_comp, h_status, h_action = st.columns([0.9, 3.8, 1.5, 1.0, 1.6])
     with h_sev:
@@ -492,6 +864,8 @@ def _render_ai_error_list_section(incidents_df: pd.DataFrame) -> None:
                 st.markdown(":red[AI Error]")
             else:
                 st.caption("Pending")
+            if inc_id in jira_links_store:
+                st.caption(f"Jira: `{jira_links_store[inc_id]['key']}`")
         with c_action:
             if inc_id in results_store:
                 btn_label = "View AI Analysis"
