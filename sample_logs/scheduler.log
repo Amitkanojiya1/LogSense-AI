@@ -1,0 +1,26 @@
+[2026/12/20 08:00:05] [INFO] [pulsecron.engine] Scheduler started with 6 registered synthetic jobs
+[2026/12/20 08:01:00] [INFO] [pulsecron.jobs] Started job job_daily_digest (run_id=run_2001)
+[2026/12/20 08:01:04] [INFO] [pulsecron.jobs] Completed job job_daily_digest (run_id=run_2001) in 4.1s
+[2026/12/20 08:02:30] [WARNING] [pulsecron.queue] Worker pool busy; job_export_csv waited 18.5s before dispatch
+[2026/12/20 08:03:15] [DEBUG] [pulsecron.heartbeat] Heartbeat received from worker-node-02 (active_jobs=2)
+[2026/12/20 08:04:00] [ERROR] [pulsecron.jobs] Job job_invoice_sync failed (run_id=run_2004)
+Traceback (most recent call last):
+  File "/opt/pulsecron/jobs/invoice_sync.py", line 57, in fetch_batch
+    payload = client.get_invoices(batch_id="BATCH-904")
+  File "/opt/pulsecron/clients/billing_mock.py", line 31, in get_invoices
+    raise ConnectionError("Billing mock endpoint refused connection on port 9443")
+ConnectionError: Billing mock endpoint refused connection on port 9443
+During handling of the above exception, another exception occurred:
+Traceback (most recent call last):
+  File "/opt/pulsecron/runner.py", line 112, in execute_job
+    return job.run()
+  File "/opt/pulsecron/jobs/invoice_sync.py", line 79, in run
+    raise RuntimeError("Aborting job_invoice_sync after 3 failed retries")
+RuntimeError: Aborting job_invoice_sync after 3 failed retries
+[2026/12/20 08:04:45] [ERROR] [pulsecron.jobs] Job job_daily_cleanup failed (run_id=run_2005)
+[2026/12/20 08:05:00] [WARNING] [pulsecron.jobs] Skipping overlapping execution for job_invoice_sync
+[2026/12/20 08:05:15] [ERROR] [pulsecron.jobs] Job job_payroll_export failed (run_id=run_2006)
+[2026/12/20 08:05:40] [ERROR] [pulsecron.config] Cron expression syntax invalid for maintenance_window
+[2026/12/20 08:06:00] [CRITICAL] [pulsecron.engine] Missed 3 consecutive heartbeats from worker-node-02; marking node offline
+[2026/12/20 08:06:15] [INFO] [pulsecron.engine] Reassigned pending jobs from worker-node-02 to worker-node-01
+[2026/12/20 08:07:00] [INFO] [pulsecron.jobs] Completed job job_cache_warmup (run_id=run_2008) in 2.3s

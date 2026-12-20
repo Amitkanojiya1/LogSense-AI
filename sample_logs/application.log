@@ -1,0 +1,42 @@
+2026-12-20 08:00:01,102 INFO [cartflow.api] Starting CartFlow Web API v2.4.0 on host app-node-01
+2026-12-20 08:00:02,418 DEBUG [cartflow.config] Loaded fictional environment profile: staging-west
+2026-12-20 08:01:14,509 INFO [cartflow.auth] Authenticated user usr_1042 for session ses_889a
+2026-12-20 08:02:33,871 WARNING [cartflow.checkout] Promo code WINTER25 validation took 1420ms (threshold: 500ms)
+2026-12-20 08:03:05,214 INFO [cartflow.orders] Created order ORD-2026-9001 for user usr_1042 (total=$129.50)
+2026-12-20 08:04:19,642 ERROR [cartflow.payments] Payment authorization failed for order ORD-2026-9002 via NorthwindPay
+Traceback (most recent call last):
+  File "/opt/cartflow/services/checkout.py", line 118, in submit_order
+    receipt = payment_client.authorize(order.order_id, order.total_cents)
+  File "/opt/cartflow/clients/northwind_pay.py", line 64, in authorize
+    raise TimeoutError("NorthwindPay sandbox timed out after 5.0s for ref NWP-7741")
+TimeoutError: NorthwindPay sandbox timed out after 5.0s for ref NWP-7741
+2026-12-20 08:04:20,011 WARN [cartflow.payments] Queued order ORD-2026-9002 for retry attempt 1 of 3
+2026-12-20 08:05:10,120 ERROR [cartflow.api] API request timed out calling upstream host=pay-gw-01 endpoint=/v1/charge duration=5012ms request_id=req_7001
+2026-12-20 08:05:14,445 ERROR [cartflow.api] API request timed out calling upstream host=pay-gw-02 endpoint=/v1/charge duration=5034ms request_id=req_7002
+2026-12-20 08:05:19,008 ERROR [cartflow.api] API request timed out calling upstream host=pay-gw-01 endpoint=/v1/charge duration=5108ms request_id=req_7003
+2026-12-20 08:05:25,311 ERROR [cartflow.api] API request timed out calling upstream host=pay-gw-03 endpoint=/v1/charge duration=5220ms request_id=req_7004
+2026-12-20 08:05:31,802 ERROR [cartflow.api] API request timed out calling upstream host=pay-gw-02 endpoint=/v1/charge duration=5089ms request_id=req_7005
+2026-12-20 08:05:38,910 ERROR [cartflow.api] API request timed out calling upstream host=pay-gw-04 endpoint=/v1/charge duration=5195ms request_id=req_7006
+2026-12-20 08:05:44,903 INFO [cartflow.notifications] Dispatched receipt email notif_5512 for order ORD-2026-9001
+2026-12-20 08:06:01,100 ERROR [cartflow.gateway] Upstream endpoint /api/v1/orders returned HTTP 500 Internal Server Error request_id=req_8001
+2026-12-20 08:06:05,214 ERROR [cartflow.gateway] Upstream endpoint /api/v1/orders returned HTTP 500 Internal Server Error request_id=req_8002
+2026-12-20 08:06:09,320 ERROR [cartflow.gateway] Upstream endpoint /api/v1/catalog returned HTTP 502 Bad Gateway request_id=req_8003
+2026-12-20 08:06:14,412 ERROR [cartflow.gateway] Upstream endpoint /api/v1/shipping returned HTTP 503 Service Unavailable request_id=req_8004
+2026-12-20 08:06:19,551 ERROR [cartflow.gateway] Upstream endpoint /api/v1/tax returned HTTP 504 Gateway Timeout request_id=req_8005
+2026-12-20 08:06:30,104 ERROR [cartflow.auth] Authentication failed for user usr_2001 from 10.14.2.18 request_id=req_9001
+2026-12-20 08:06:33,221 ERROR [cartflow.auth] Authentication failed for user usr_2002 from 10.14.2.44 request_id=req_9002
+2026-12-20 08:06:36,390 ERROR [cartflow.auth] Authentication failed for user usr_2003 from 10.14.3.12 request_id=req_9003
+2026-12-20 08:06:40,512 ERROR [cartflow.auth] Authentication failed for user usr_2004 from 10.14.3.99 request_id=req_9004
+2026-12-20 08:06:48,015 ERROR [cartflow.exports] PDF receipt rendering failed due to missing font asset Helvetica-Demo
+2026-12-20 08:06:55,442 ERROR [cartflow.notifications] Email template compilation failed for template welcome_v3
+2026-12-20 08:07:02,119 ERROR [cartflow.telemetry] Non-critical telemetry beacon upload failed
+2026-12-20 08:07:12,337 CRITICAL [cartflow.api] Unhandled exception in cart service worker; circuit breaker opened
+Traceback (most recent call last):
+  File "/opt/cartflow/middleware/error_handler.py", line 39, in dispatch
+    return await call_next(request)
+  File "/opt/cartflow/services/inventory.py", line 203, in reserve_stock
+    raise RuntimeError("Inventory cache partition INV-EAST unreachable on node cache-03")
+RuntimeError: Inventory cache partition INV-EAST unreachable on node cache-03
+2026-12-20 08:07:13,004 INFO [cartflow.health] Readiness check marked degraded while circuit breaker resets
+2026-12-20 08:08:00,120 WARNING [cartflow.rate_limit] Client req_src_demo_09 approached 90% of hourly quota
+2026-12-20 08:08:45,765 INFO [cartflow.health] Inventory cache partition INV-EAST restored; service healthy

@@ -1,0 +1,8 @@
+streamlit
+pandas
+plotly
+python-dotenv
+google-genai
+sqlalchemy
+reportlab
+pytest
