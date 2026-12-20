@@ -16,6 +16,7 @@ from backend.jira_client import (
     build_plain_description,
     compute_incident_fingerprint,
     create_jira_issue,
+    find_issues_by_fingerprints,
     find_similar_issues,
     get_jira_configuration_status,
     map_severity_to_priority,
@@ -188,6 +189,87 @@ class TestDuplicateDetection:
         assert result["exact_open_match"] is None
         assert [c["key"] for c in result["exact_closed_matches"]] == ["LS-5"]
         assert [s["key"] for s in result["similar_open_matches"]] == ["LS-19"]
+
+
+class TestBatchFingerprintLookup:
+    def test_empty_incidents_returns_empty_without_http(self) -> None:
+        session = MagicMock()
+        assert find_issues_by_fingerprints([], session=session, load_env=False) == {}
+        assert session.request.call_count == 0
+
+    def test_matches_multiple_and_prefers_open_over_done(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_jira_env(monkeypatch)
+        inc_db = _sample_incident()
+        inc_app = {
+            **_sample_incident(),
+            "incident_id": "INC-APP001",
+            "signature": "Application Crash|*|unhandled crash",
+            "error_category": "Application Crash",
+        }
+        fp_db = compute_incident_fingerprint(inc_db)
+        fp_app = compute_incident_fingerprint(inc_app)
+
+        session = MagicMock()
+        session.request.return_value = _mock_response(
+            200,
+            {
+                "issues": [
+                    {
+                        "key": "LS-1",
+                        "fields": {
+                            "summary": "Closed DB ticket",
+                            "status": {"name": "Done", "statusCategory": {"name": "Done"}},
+                            "labels": ["logsense-ai", fp_db],
+                        },
+                    },
+                    {
+                        "key": "LS-42",
+                        "fields": {
+                            "summary": "Open DB ticket",
+                            "status": {"name": "In Progress", "statusCategory": {"name": "In Progress"}},
+                            "labels": ["logsense-ai", fp_db],
+                        },
+                    },
+                    {
+                        "key": "LS-9",
+                        "fields": {
+                            "summary": "Closed App crash",
+                            "status": {"name": "Done", "statusCategory": {"name": "Done"}},
+                            "labels": ["logsense-ai", fp_app],
+                        },
+                    },
+                ]
+            },
+        )
+        matched = find_issues_by_fingerprints([inc_db, inc_app], session=session, load_env=False)
+        assert session.request.call_count == 1
+        assert matched["INC-79B44432"]["key"] == "LS-42"
+        assert matched["INC-79B44432"]["linked_via"] == "auto_matched"
+        assert matched["INC-APP001"]["key"] == "LS-9"
+        assert matched["INC-APP001"]["linked_via"] == "auto_matched_closed"
+
+    def test_chunks_large_fingerprint_batches(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _set_jira_env(monkeypatch)
+        incidents = [
+            {
+                "incident_id": f"INC-{i}",
+                "signature": f"sig-{i}",
+                "error_category": "Other Application Error",
+            }
+            for i in range(5)
+        ]
+        session = MagicMock()
+        session.request.return_value = _mock_response(200, {"issues": []})
+        matched = find_issues_by_fingerprints(
+            incidents,
+            chunk_size=2,
+            session=session,
+            load_env=False,
+        )
+        assert matched == {}
+        assert session.request.call_count == 3
 
 
 class TestCreateAndComment:

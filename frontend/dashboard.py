@@ -23,6 +23,7 @@ from backend.jira_client import (
     build_jira_labels,
     build_plain_description,
     create_jira_issue,
+    find_issues_by_fingerprints,
     find_similar_issues,
     get_jira_configuration_status,
     map_severity_to_priority,
@@ -45,6 +46,8 @@ _SESSION_JIRA_LINKS_KEY = "jira_linked_issues"
 _SESSION_JIRA_SEARCH_KEY = "jira_duplicate_searches"
 _SESSION_JIRA_ERRORS_KEY = "jira_action_errors"
 _SESSION_JIRA_COMMENTS_KEY = "jira_occurrence_comments"
+_SESSION_JIRA_SYNCED_KEY = "jira_links_synced"
+_SESSION_JIRA_SYNC_WARNING_KEY = "jira_sync_warning"
 _SESSION_UPLOADER_VERSION_KEY = "log_uploader_version"
 
 _JIRA_ISSUE_TYPE_OPTIONS: tuple[str, ...] = ("Bug", "Task", "Incident", "Story")
@@ -92,6 +95,8 @@ def _clear_jira_state() -> None:
     st.session_state.pop(_SESSION_JIRA_SEARCH_KEY, None)
     st.session_state.pop(_SESSION_JIRA_ERRORS_KEY, None)
     st.session_state.pop(_SESSION_JIRA_COMMENTS_KEY, None)
+    st.session_state.pop(_SESSION_JIRA_SYNCED_KEY, None)
+    st.session_state.pop(_SESSION_JIRA_SYNC_WARNING_KEY, None)
 
 
 def _clear_analysis_state() -> None:
@@ -153,6 +158,49 @@ def _get_jira_comments_store() -> dict[str, str]:
     if _SESSION_JIRA_COMMENTS_KEY not in st.session_state:
         st.session_state[_SESSION_JIRA_COMMENTS_KEY] = {}
     return st.session_state[_SESSION_JIRA_COMMENTS_KEY]
+
+
+def _sync_existing_jira_links(incidents_df: pd.DataFrame) -> int:
+    """Batch-sync existing Jira tickets matching grouped incident fingerprints.
+
+    Open issues are auto-linked into ``jira_linked_issues`` so any user uploading
+    the same log immediately sees the existing Jira ticket link. Closed/Done
+    matches are cached as ``exact_closed_matches`` so the modal flags regressions.
+    """
+    jira_status = get_jira_configuration_status()
+    if not jira_status.configured or incidents_df is None or incidents_df.empty:
+        st.session_state[_SESSION_JIRA_SYNCED_KEY] = True
+        st.session_state.pop(_SESSION_JIRA_SYNC_WARNING_KEY, None)
+        return 0
+
+    links_store = _get_jira_links_store()
+    search_store = _get_jira_search_store()
+    try:
+        matches = find_issues_by_fingerprints(incidents_df.to_dict(orient="records"))
+    except JiraClientError as exc:
+        st.session_state[_SESSION_JIRA_SYNCED_KEY] = True
+        st.session_state[_SESSION_JIRA_SYNC_WARNING_KEY] = exc.message
+        return 0
+
+    linked_count = 0
+    for inc_id, issue in matches.items():
+        if issue.get("status_category", "").lower() == "done":
+            # Keep closed matches ready for regression linking without auto-commenting.
+            existing_search = search_store.get(inc_id)
+            if not existing_search:
+                search_store[inc_id] = {
+                    "fingerprint": "",
+                    "exact_open_match": None,
+                    "exact_closed_matches": [issue],
+                    "similar_open_matches": [],
+                }
+        else:
+            links_store[inc_id] = issue
+            linked_count += 1
+
+    st.session_state[_SESSION_JIRA_SYNCED_KEY] = True
+    st.session_state.pop(_SESSION_JIRA_SYNC_WARNING_KEY, None)
+    return linked_count
 
 
 def _render_jira_create_form(
@@ -775,7 +823,12 @@ def _render_ai_error_list_section(incidents_df: pd.DataFrame) -> None:
         st.info("No errors or warnings were detected in the parsed log entries.")
         return
 
-    filter_col1, filter_col2 = st.columns([1.4, 2.6])
+    jira_configured = get_jira_configuration_status().configured
+    if jira_configured and not st.session_state.get(_SESSION_JIRA_SYNCED_KEY):
+        with st.spinner("Checking Jira for existing linked tickets..."):
+            _sync_existing_jira_links(incidents_df)
+
+    filter_col1, filter_col2, filter_col3 = st.columns([1.4, 2.2, 0.9])
     with filter_col1:
         include_warnings = st.checkbox(
             "Include WARNING / WARN entries",
@@ -789,6 +842,21 @@ def _render_ai_error_list_section(incidents_df: pd.DataFrame) -> None:
             label_visibility="collapsed",
             key="ai_list_search",
         )
+    with filter_col3:
+        if jira_configured and st.button(
+            "Sync Jira",
+            key="sync_jira_links_btn",
+            use_container_width=True,
+            help="Re-check Jira Cloud for existing or newly created tickets matching these errors.",
+        ):
+            with st.spinner("Syncing Jira tickets..."):
+                found = _sync_existing_jira_links(incidents_df)
+            if not st.session_state.get(_SESSION_JIRA_SYNC_WARNING_KEY):
+                st.toast(f"Synced Jira — {found} open linked ticket(s) found.")
+
+    sync_warning = st.session_state.get(_SESSION_JIRA_SYNC_WARNING_KEY)
+    if sync_warning:
+        st.caption(f":orange[Jira auto-sync unavailable: {sync_warning}]")
 
     ai_df = incidents_df.copy()
     if not include_warnings:
@@ -824,8 +892,9 @@ def _render_ai_error_list_section(incidents_df: pd.DataFrame) -> None:
     results_store = _get_ai_results_store()
     errors_store = _get_ai_errors_store()
     jira_links_store = _get_jira_links_store()
+    jira_search_store = _get_jira_search_store()
 
-    h_sev, h_err, h_comp, h_status, h_action = st.columns([0.9, 3.8, 1.5, 1.0, 1.6])
+    h_sev, h_err, h_comp, h_status, h_action = st.columns([0.85, 3.55, 1.4, 1.35, 1.55])
     with h_sev:
         st.caption("**Severity**")
     with h_err:
@@ -833,7 +902,7 @@ def _render_ai_error_list_section(incidents_df: pd.DataFrame) -> None:
     with h_comp:
         st.caption("**Component(s)**")
     with h_status:
-        st.caption("**AI Status**")
+        st.caption("**AI / Jira Status**")
     with h_action:
         st.caption("**Action**")
 
@@ -847,7 +916,7 @@ def _render_ai_error_list_section(incidents_df: pd.DataFrame) -> None:
         comps = ", ".join(row.get("affected_components") or []) or "Unknown"
 
         c_sev, c_err, c_comp, c_status, c_action = st.columns(
-            [0.9, 3.8, 1.5, 1.0, 1.6],
+            [0.85, 3.55, 1.4, 1.35, 1.55],
             vertical_alignment="center",
         )
         with c_sev:
@@ -865,7 +934,14 @@ def _render_ai_error_list_section(incidents_df: pd.DataFrame) -> None:
             else:
                 st.caption("Pending")
             if inc_id in jira_links_store:
-                st.caption(f"Jira: `{jira_links_store[inc_id]['key']}`")
+                linked_issue = jira_links_store[inc_id]
+                issue_key = linked_issue["key"]
+                issue_url = linked_issue["url"]
+                issue_status = linked_issue.get("status", "Open")
+                st.markdown(f"[`{issue_key}` ↗]({issue_url}) · *{issue_status}*")
+            elif inc_id in jira_search_store and jira_search_store[inc_id].get("exact_closed_matches"):
+                closed_issue = jira_search_store[inc_id]["exact_closed_matches"][0]
+                st.markdown(f"[`{closed_issue['key']}` ↗]({closed_issue['url']}) · *Resolved*")
         with c_action:
             if inc_id in results_store:
                 btn_label = "View AI Analysis"
@@ -1047,6 +1123,7 @@ def render_log_analysis() -> None:
                         incidents_df, detected_df = analyze_errors(parsed_df)
                         st.session_state[_SESSION_INCIDENTS_KEY] = incidents_df
                         st.session_state[_SESSION_DETECTED_KEY] = detected_df
+                        _sync_existing_jira_links(incidents_df)
                     except Exception as exc:
                         st.error(f"Logs parsed, but automatic error grouping failed: {exc}")
     elif parsed_df is not None:

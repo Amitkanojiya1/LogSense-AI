@@ -732,6 +732,84 @@ def find_similar_issues(
     }
 
 
+def find_issues_by_fingerprints(
+    incidents: Sequence[Mapping[str, Any]] | None,
+    *,
+    chunk_size: int = 50,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    session: Any | None = None,
+    load_env: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Batch-lookup existing Jira tickets matching any incident fingerprint.
+
+    Returns a mapping of ``{incident_id: formatted_issue}`` using one JQL call
+    per ``chunk_size`` unique fingerprints. Open issues are always preferred over
+    Done/resolved issues when both share the same fingerprint.
+    """
+    if not incidents:
+        return {}
+
+    config = _resolve_jira_config(load_env=load_env)
+    if config is None:
+        status = get_jira_configuration_status(load_env=load_env)
+        raise JiraClientError(status.reason, error_type="configuration")
+
+    fp_to_ids: dict[str, list[str]] = {}
+    for inc in incidents:
+        if not isinstance(inc, Mapping):
+            continue
+        inc_id = str(inc.get("incident_id") or "").strip()
+        if not inc_id:
+            continue
+        fp = compute_incident_fingerprint(inc)
+        fp_to_ids.setdefault(fp, []).append(inc_id)
+
+    if not fp_to_ids:
+        return {}
+
+    proj = _escape_jql_string(config.project_key)
+    all_fps = list(fp_to_ids.keys())
+    step = max(1, int(chunk_size))
+
+    best_by_fp: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(all_fps), step):
+        chunk = all_fps[start : start + step]
+        labels_csv = ", ".join(f'"{_escape_jql_string(fp)}"' for fp in chunk)
+        jql = f'project = "{proj}" AND labels in ({labels_csv}) ORDER BY updated DESC'
+        raw_issues = _search_jql(
+            jql,
+            config,
+            max_results=100,
+            timeout_seconds=timeout_seconds,
+            session=session,
+        )
+
+        for raw in raw_issues:
+            formatted = _format_issue(raw, config.base_url, similarity=1.0)
+            is_done = formatted["status_category"].lower() == "done"
+            for label in formatted.get("labels") or []:
+                if label not in fp_to_ids:
+                    continue
+                existing = best_by_fp.get(label)
+                if existing is None:
+                    best_by_fp[label] = {
+                        **formatted,
+                        "linked_via": "auto_matched_closed" if is_done else "auto_matched",
+                    }
+                elif existing["status_category"].lower() == "done" and not is_done:
+                    # Prefer an open issue over a resolved one for the same signature.
+                    best_by_fp[label] = {
+                        **formatted,
+                        "linked_via": "auto_matched",
+                    }
+
+    matched_by_id: dict[str, dict[str, Any]] = {}
+    for fp, issue in best_by_fp.items():
+        for inc_id in fp_to_ids.get(fp, ()):
+            matched_by_id[inc_id] = dict(issue)
+    return matched_by_id
+
+
 def _link_related_issues(
     new_issue_key: str,
     related_issue_key: str,
